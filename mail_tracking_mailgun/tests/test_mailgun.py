@@ -445,13 +445,39 @@ class TestMailgun(BaseCommon):
             self.partner.check_email_validity()
 
     @patch(f"{_packagepath}.models.res_partner.requests")
+    def test_incomplete_validation_response(self, mock_request):
+        auto_partner = self.partner.with_context(mailgun_auto_check=True)
+        self.partner.email_bounced = False
+        mock_request.get.return_value.status_code = 503
+        auto_partner.check_email_validity()
+        mock_request.get.return_value.json.assert_not_called()
+        mock_request.get.return_value.status_code = 200
+        mock_request.get.return_value.json.return_value = {"is_valid": True}
+        with self.assertRaises(UserError):
+            self.partner.check_email_validity()
+        auto_partner.check_email_validity()
+        self.assertFalse(self.partner.email_bounced)
+
+    @patch(f"{_packagepath}.models.res_partner.requests")
     def test_bounced(self, mock_request):
         self.partner.email_bounced = True
         mock_request.get.return_value.status_code = 404
         self.partner.check_email_bounced()
         self.assertFalse(self.partner.email_bounced)
         mock_request.get.return_value.status_code = 200
+        self.env["ir.config_parameter"].set_str("mailgun.domain", "mg.example.com")
+        mock_request.post.return_value.status_code = 200
         self.partner.force_set_bounced()
+        self.assertEqual(
+            mock_request.post.call_args.args[0],
+            "https://api.mailgun.net/v3/mg.example.com/bounces",
+        )
+        self.assertTrue(self.partner.email_bounced)
+        self.partner.force_set_bounced()
+        self.assertTrue(self.partner.email_bounced)
+        mock_request.post.return_value.status_code = 503
+        self.partner.force_set_bounced()
+        self.assertTrue(self.partner.email_bounced)
         self.partner.check_email_bounced()
         self.assertTrue(self.partner.email_bounced)
         mock_request.delete.return_value.status_code = 200

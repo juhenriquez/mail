@@ -66,6 +66,7 @@ class ResPartner(models.Model):
                     " in order to be able to check mails validity"
                 )
             )
+        auto_check = self.env.context.get("mailgun_auto_check")
         for partner in self.filtered("email"):
             res = requests.get(
                 urljoin(params.api_url, "/v3/address/validate"),
@@ -73,25 +74,21 @@ class ResPartner(models.Model):
                 params={"address": partner.email, "mailbox_verification": True},
                 timeout=timeout,
             )
-            if (
-                not res
-                or res.status_code != 200
-                and not self.env.context.get("mailgun_auto_check")
-            ):
+            if res.status_code != 200:
+                if auto_check:
+                    continue
                 raise UserError(
-                    self.env._(
-                        f"Error {res.status_code} trying to check mail"
-                        or "of connection"
-                    )
+                    self.env._("Error %s trying to check mail", res.status_code)
                 )
             content = res.json()
-            if "mailbox_verification" not in content:
-                if not self.env.context.get("mailgun_auto_check"):
-                    raise UserError(
-                        self.env._(
-                            "Mailgun Error. Mailbox verification value wasn't returned"
-                        )
+            if "mailbox_verification" not in content or "is_valid" not in content:
+                if auto_check:
+                    continue
+                raise UserError(
+                    self.env._(
+                        "Mailgun Error. Mailbox verification value wasn't returned"
                     )
+                )
             # Not a valid address: API sets 'is_valid' as False
             # and 'mailbox_verification' as None
             if not content["is_valid"]:
@@ -101,33 +98,32 @@ class ResPartner(models.Model):
                     " in order to avoid sending issues",
                     partner.email,
                 )
-                if not self.env.context.get("mailgun_auto_check"):
+                if not auto_check:
                     raise UserError(body)
                 partner.message_post(body=body)
             # If the mailbox is not valid API returns 'mailbox_verification'
             # as a string with value 'false'
-            if content["mailbox_verification"] == "false":
+            elif content["mailbox_verification"] == "false":
                 partner.email_bounced = True
                 body = self.env._(
                     "%s failed the mailbox verification. Please check it"
                     " in order to avoid sending issues",
                     partner.email,
                 )
-                if not self.env.context.get("mailgun_auto_check"):
+                if not auto_check:
                     raise UserError(body)
                 partner.message_post(body=body)
             # If Mailgun can't complete the validation request the API returns
             # 'mailbox_verification' as a string set to 'unknown'
-            if content["mailbox_verification"] == "unknown":
-                if not self.env.context.get("mailgun_auto_check"):
-                    raise UserError(
-                        self.env._(
-                            "%s couldn't be verified. Either the request couln't"
-                            " be completed or the mailbox provider doesn't "
-                            "support email verification",
-                            partner.email,
-                        )
+            elif content["mailbox_verification"] == "unknown" and not auto_check:
+                raise UserError(
+                    self.env._(
+                        "%s couldn't be verified. Either the request couldn't"
+                        " be completed or the mailbox provider doesn't "
+                        "support email verification",
+                        partner.email,
                     )
+                )
 
     def check_email_bounced(self):
         """
@@ -170,12 +166,13 @@ class ResPartner(models.Model):
         )
         for partner in self:
             res = requests.post(
-                urljoin(api_url, "/v3/{domain}/bounces"),
+                urljoin(api_url, f"/v3/{domain}/bounces"),
                 auth=("api", api_key),
                 data={"address": partner.email},
                 timeout=timeout,
             )
-            partner.email_bounced = res.status_code == 200 and not partner.email_bounced
+            if res.status_code == 200:
+                partner.email_bounced = True
 
     def force_unset_bounced(self):
         """

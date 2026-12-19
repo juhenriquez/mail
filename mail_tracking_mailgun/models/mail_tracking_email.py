@@ -100,7 +100,7 @@ class MailTrackingEmail(models.Model):
         ts = event.get("timestamp", False)
         try:
             ts = float(ts)
-        except Exception:
+        except (TypeError, ValueError, OverflowError):
             ts = False
         if ts:
             dt = datetime.fromtimestamp(ts, timezone.utc)
