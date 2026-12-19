@@ -3,7 +3,9 @@
 # Copyright 2021 Tecnativa - Jairo Llopis
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl).
 
+import json
 from contextlib import contextmanager, suppress
+from copy import deepcopy
 from unittest.mock import patch
 
 from freezegun import freeze_time
@@ -16,6 +18,7 @@ from odoo.tools import mute_logger
 from odoo.addons.base.tests.common import BaseCommon
 
 from ..controllers.main import MailTrackingController
+from ..wizards.res_config_settings import WEBHOOK_EVENTS
 
 try:
     from odoo.addons.http_routing.tests.common import MockRequest
@@ -113,8 +116,12 @@ class TestMailgun(BaseCommon):
         cls.partner = cls.env["res.partner"].create(
             {"name": "Mr. Odoo", "email": "mrodoo@example.com"}
         )
-        cls.response = {"items": [cls.event]}
         cls.MailTrackingController = MailTrackingController()
+
+    def setUp(self):
+        super().setUp()
+        self.event = deepcopy(self.event)
+        self.response = {"items": [self.event]}
 
     @contextmanager
     def _request_mock(self, reset_replay_cache=True):
@@ -417,6 +424,9 @@ class TestMailgun(BaseCommon):
         }
         with self.assertRaises(UserError):
             self.partner.check_email_validity()
+        self.partner.with_context(mailgun_auto_check=True).check_email_validity()
+        self.assertTrue(self.partner.email_bounced)
+        self.partner.email_bounced = False
         # Not a valid mail address
         mock_request.get.return_value.json.return_value = {
             "is_valid": False,
@@ -465,6 +475,9 @@ class TestMailgun(BaseCommon):
         self.partner.check_email_bounced()
         self.assertFalse(self.partner.email_bounced)
         mock_request.get.return_value.status_code = 200
+        self.partner.check_email_bounced()
+        self.assertTrue(self.partner.email_bounced)
+        self.partner.email_bounced = False
         self.env["ir.config_parameter"].set_str("mailgun.domain", "mg.example.com")
         mock_request.post.return_value.status_code = 200
         self.partner.force_set_bounced()
@@ -512,3 +525,110 @@ class TestMailgun(BaseCommon):
         mock_request.get.return_value.json.return_value = {}
         with self.assertRaises(UserError):
             self.tracking_email.action_manual_check_mailgun()
+
+    def test_tracking_headers(self):
+        tracking_id = str(self.tracking_email.id)
+        headers = self.env["ir.mail_server"]._tracking_headers_add(
+            tracking_id, {"X-Custom": "keep"}
+        )
+        self.assertEqual(headers["X-Custom"], "keep")
+        self.assertEqual(headers["X-Odoo-MailTracking-ID"], tracking_id)
+        self.assertEqual(
+            json.loads(headers["X-Mailgun-Variables"]),
+            {"odoo_db": self.env.cr.dbname, "tracking_email_id": tracking_id},
+        )
+
+    @patch(f"{_packagepath}.wizards.res_config_settings.requests")
+    def test_register_webhooks(self, http):
+        params = self.env["ir.config_parameter"]
+        params.set_str("mailgun.domain", "mg.example.com")
+        params.set_str("mailgun.api_url", "https://api.eu.example.com/v3")
+        params.set_str("mailgun.webhooks_domain", "https://odoo.example.com")
+        params.set_int("mailgun.timeout", 17)
+        self.env["res.config.settings"].mail_tracking_mailgun_register_webhooks()
+        callback = f"https://odoo.example.com/mail/tracking/mailgun/all?db={self.env.cr.dbname}"
+        self.assertCountEqual(
+            [request.kwargs["data"]["id"] for request in http.post.call_args_list],
+            WEBHOOK_EVENTS,
+        )
+        for request in http.post.call_args_list:
+            self.assertEqual(
+                request.args[0],
+                "https://api.eu.example.com/v3/domains/mg.example.com/webhooks",
+            )
+            self.assertEqual(request.kwargs["data"]["url"], [callback])
+            self.assertEqual(request.kwargs["timeout"], 17)
+            self.assertEqual(
+                request.kwargs["auth"], ("api", params.get_str("mailgun.apikey"))
+            )
+        self.assertEqual(
+            http.post.return_value.raise_for_status.call_count, len(WEBHOOK_EVENTS)
+        )
+
+    @patch(f"{_packagepath}.wizards.res_config_settings.requests")
+    def test_unregister_webhooks(self, http):
+        self.env["ir.config_parameter"].set_str("mailgun.domain", "mg.example.com")
+        endpoint = "https://api.mailgun.net/v3/domains/mg.example.com/webhooks"
+        http.get.return_value.json.return_value = {
+            "webhooks": {
+                "delivered": {
+                    "urls": ["https://one.example.com", "https://two.example.com"]
+                },
+                "clicked": {"url": "https://old.example.com"},
+            }
+        }
+        self.env["res.config.settings"].mail_tracking_mailgun_unregister_webhooks()
+        http.get.return_value.raise_for_status.assert_called_once_with()
+        self.assertEqual(http.get.call_args.args[0], endpoint)
+        self.assertCountEqual(
+            [request.args[0] for request in http.delete.call_args_list],
+            [f"{endpoint}/delivered", f"{endpoint}/clicked"],
+        )
+        self.assertEqual(http.delete.return_value.raise_for_status.call_count, 2)
+
+    def test_replayed_webhook(self):
+        with self._request_mock():
+            self.MailTrackingController.mail_tracking_mailgun_webhook()
+            with self.assertRaises(NotAcceptable):
+                self.MailTrackingController.mail_tracking_mailgun_webhook()
+        self.assertEqual(len(self.event_search("delivered")), 1)
+
+    def test_expired_webhook(self):
+        with self._request_mock(), self.assertRaisesRegex(ValidationError, "too old"):
+            self.MailTrackingController._mail_tracking_mailgun_webhook_verify(
+                str(int(self.timestamp) - 600), self.token, self.signature
+            )
+        self.assertFalse(self.tracking_email.tracking_event_ids.filtered("mailgun_id"))
+
+    def test_duplicate_event(self):
+        self.tracking_email._mailgun_event_process(self.event, {})
+        existing = self.event_search("delivered")
+        duplicate = self.tracking_email._mailgun_event_process(self.event, {})
+        self.assertEqual(duplicate, existing)
+        self.assertEqual(len(self.event_search("delivered")), 1)
+
+    def test_invalid_event_timestamp(self):
+        metadata = self.tracking_email._mailgun_metadata(
+            "delivered", dict(self.event, timestamp="invalid"), {}
+        )
+        self.assertNotIn("timestamp", metadata)
+        self.assertEqual(metadata["recipient"], self.recipient)
+
+    def test_bounce_notification_from_webhook(self):
+        messages = self.partner.message_ids
+        self.partner.sudo()._email_bounced_set("Mailbox unavailable", False)
+        notification = self.partner.message_ids - messages
+        self.assertEqual(len(notification), 1)
+        self.assertIn("Mailbox unavailable", notification.body)
+
+    def test_webhook_without_signing_key_warns(self):
+        self.env["ir.config_parameter"].set_str("mailgun.webhook_signing_key", "")
+        with (
+            self._request_mock(),
+            self.assertLogs(
+                f"{_packagepath}.controllers.main", level="WARNING"
+            ) as logs,
+        ):
+            self.MailTrackingController.mail_tracking_mailgun_webhook()
+        self.assertIn("mailgun.webhook_signing_key", logs.output[0])
+        self.assertEqual(len(self.event_search("delivered")), 1)
