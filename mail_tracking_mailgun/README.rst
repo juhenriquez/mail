@@ -32,7 +32,8 @@ Mail tracking for Mailgun
 
 |badge1| |badge2| |badge3| |badge4| |badge5|
 
-This module integrates mail_recipient_tracking events with Mailgun webhooks.
+This module integrates mail_recipient_tracking events with Mailgun
+webhooks.
 
 `Mailgun <https://www.mailgun.com>`__ is a service that provides an
 e-mail sending infrastructure through an SMTP server or via API. You can
@@ -77,9 +78,9 @@ Usage
 =====
 
 In your mail tracking status screens (explained on module
-*mail_recipient_tracking*), you will see a more accurate information, like the
-'Received' or 'Bounced' status, which are not usually detected by normal
-SMTP servers.
+*mail_recipient_tracking*), you will see a more accurate information,
+like the 'Received' or 'Bounced' status, which are not usually detected
+by normal SMTP servers.
 
 It's also possible to make some checks to the partner's email addresses
 against the Mailgun API:
@@ -136,6 +137,8 @@ Contributors
   - Ernesto Tejeda
   - Jairo Llopis
   - Carlos Roca
+
+- Juliano Henriquez juliano@consultoriahenca.com
 
 Other credits
 -------------
