@@ -11,6 +11,7 @@ from unittest.mock import patch
 from freezegun import freeze_time
 from werkzeug.exceptions import NotAcceptable
 
+from odoo import api
 from odoo.exceptions import MissingError, UserError, ValidationError
 from odoo.tests import Form
 from odoo.tools import mute_logger
@@ -124,7 +125,7 @@ class TestMailgun(BaseCommon):
         self.response = {"items": [self.event]}
 
     @contextmanager
-    def _request_mock(self, reset_replay_cache=True):
+    def _request_mock(self, reset_replay_cache=True, env=None):
         # HACK https://github.com/odoo/odoo/pull/78424
         if MockRequest is None:
             self.skipTest("MockRequest not found, sorry")
@@ -132,7 +133,7 @@ class TestMailgun(BaseCommon):
             with suppress(AttributeError):
                 del self.env.registry._mail_tracking_mailgun_processed_tokens
         # Imitate Mailgun JSON request
-        mock = MockRequest(self.env)
+        mock = MockRequest(env if env is not None else self.env)
         with mock as request:
             request.dispatcher.jsonrequest = {
                 "signature": {
@@ -243,6 +244,20 @@ class TestMailgun(BaseCommon):
         for event in events:
             self.assertAlmostEqual(event.timestamp, float(self.timestamp), 5)
             self.assertEqual(event.recipient, self.recipient)
+
+    def test_event_delivered_without_user(self):
+        """The webhook route is auth="none", so the request carries no user."""
+        # Only messages posted on a thread push the status update to the web
+        # client, which is the step that reads the current user.
+        self.tracking_email.mail_message_id.write(
+            {"model": "res.partner", "res_id": self.partner.id}
+        )
+        self.event.update({"event": "delivered"})
+        no_user_env = api.Environment(self.env.cr, None, {})
+        with self._request_mock(env=no_user_env):
+            self.MailTrackingController.mail_tracking_mailgun_webhook()
+        self.event_search("delivered")
+        self.assertEqual(self.tracking_email.state, "delivered")
 
     # https://documentation.mailgun.com/en/latest/user_manual.html#tracking-opens
     def test_event_opened(self):
