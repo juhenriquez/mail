@@ -28,6 +28,13 @@ class MailMessage(models.Model):
     mail_tracking_needs_action = fields.Boolean(
         help="The message tracking will be considered to filter tracking issues",
         default=False,
+        # mail.message checks access on at most MAX_SEARCH_LIMIT (10 000) candidates,
+        # pre-filtered with sudo on the conditions of fields that allow it. Without this
+        # flag the "Failed" counter (is_failed_message, fetched on every web client
+        # load) is pre-filtered on the author and the notified partner only, and a user
+        # who authored or was notified of more than 10 000 messages gets "Too many
+        # messages to be processed" each time the web client loads.
+        allow_sudo_search=True,
     )
     is_failed_message = fields.Boolean(
         compute="_compute_is_failed_message",

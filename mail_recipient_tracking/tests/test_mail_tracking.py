@@ -15,6 +15,7 @@ from odoo.tests.common import TransactionCase
 from odoo.tools import mute_logger
 
 from odoo.addons.base.tests.common import HttpCaseWithUserDemo, MockSmtplibCase
+from odoo.addons.mail.models import mail_message as mail_message_module
 from odoo.addons.mail.models.mail_thread import MailThread as CoreMailThread
 from odoo.addons.mail.tests.common import mail_new_test_user
 from odoo.addons.mail.tools.discuss import Store
@@ -1845,3 +1846,38 @@ class TestAccessTrackingEmail(HttpCaseWithUserDemo, TestMailTracking):
         )
         self.assertTrue(message_data["is_failed_message"])
         self.assertTrue(message_data["partner_trackings"])
+
+    def test_failed_messages_of_a_user_with_many_messages(self):
+        """The failed messages search must not hit "Too many messages to be processed".
+
+        mail.message pre-filters a search with sudo on the conditions it allows and then
+        checks access on at most MAX_SEARCH_LIMIT candidates. Pre-filtered only on the
+        author, the failed counter raised on every web client load for a user who
+        authored more messages than that.
+        """
+        user = mail_new_test_user(
+            self.env,
+            login="failed_many_messages",
+            password="failed_many_messages",
+            groups="base.group_partner_manager,base.group_user",
+            name="failed many messages",
+        )
+        expected_message = self._create_failed_message_for_user(user)
+        for number in range(3):
+            self.env["mail.message"].create(
+                {
+                    "body": f"Message {number}",
+                    "author_id": user.partner_id.id,
+                    "message_type": "comment",
+                    "model": "res.partner",
+                    "res_id": self.recipient.id,
+                }
+            )
+        # With the limit at 3, the 4 messages authored by the user are enough to raise
+        with patch.object(mail_message_module, "MAX_SEARCH_LIMIT", 3):
+            failed_messages = (
+                self.env["mail.message"]
+                .with_user(user)
+                .search([("is_failed_message", "=", True)])
+            )
+        self.assertEqual(failed_messages, expected_message)
